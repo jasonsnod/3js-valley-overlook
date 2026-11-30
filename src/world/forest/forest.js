@@ -146,6 +146,24 @@ export function createForest(terrain, atm) {
       bushPlacements[lod][k][v].push({ matrix: new THREE.Matrix4().compose(t, q, s.setScalar(scale)), color });
     }
   }
+  // Ground cover close to the person: ferns, seedlings and low shrubs
+  // growing right up to the trail's edge and covering the steep bank behind.
+  const GC = 35, GS = 1.8;
+  for (let gx = -GC; gx <= GC; gx += GS) {
+    for (let gz = -GC; gz <= GC; gz += GS) {
+      const x = gx + (rnd() - 0.5) * GS;
+      const z = gz + (rnd() - 0.5) * GS;
+      if (Math.hypot(x, z) > GC || Math.hypot(x, z) < 1.2) continue;
+      if (trailDistance(x, z, trailDir) < TRAIL.halfWidth + 0.15 + rnd() * 0.4) continue;
+      if (inGap(x, z, 4, 0) && rnd() > 0.5) continue;
+      const v = Math.floor(rnd() * kinds[0].seeds.length);
+      q.setFromEuler(tilt.set(0, rnd() * Math.PI * 2, 0));
+      t.set(x, heightAt(x, z), z);
+      const color = new THREE.Color(0.85 + rnd() * 0.3, 1.0 + rnd() * 0.2, 0.8 + rnd() * 0.2);
+      bushPlacements[0][0][v].push({ matrix: new THREE.Matrix4().compose(t, q, s.setScalar(0.3 + rnd() * 0.3)), color });
+    }
+  }
+
   let bushes = 0;
   [0, 1].forEach((lod) => kinds.forEach(({ kind, seeds }, k) => {
     seeds.forEach((seed, v) => {

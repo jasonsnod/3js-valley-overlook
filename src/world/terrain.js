@@ -191,6 +191,14 @@ const fragmentShader = /* glsl */ `
     float trees = treeRegion(p) * (1.0 - fieldMask);
     vec3 litter = mix(vec3(0.075, 0.055, 0.032), vec3(0.05, 0.06, 0.028), tFbm(p / 3.0));
     litter *= 0.75 + 0.5 * tNoise(p * 2.5);
+    // Close up: individual fallen leaves, twigs and moss, faded out with
+    // distance before they'd shimmer.
+    float fine = (fwidth(p.x) + fwidth(p.y));
+    float closeUp = 1.0 - smoothstep(0.02, 0.08, fine);
+    float leavesFine = tNoise(p * 14.0) * 0.6 + tNoise(p * 31.0) * 0.4;
+    vec3 fineCol = mix(vec3(0.06, 0.04, 0.022), vec3(0.11, 0.075, 0.035), leavesFine);
+    fineCol = mix(fineCol, vec3(0.035, 0.055, 0.02), smoothstep(0.7, 0.8, tNoise(p * 5.0 + 9.0)) * 0.7); // moss
+    litter = mix(litter, fineCol, closeUp * 0.8);
     albedo = mix(albedo, litter, trees);
     // dappled light through the canopy (the low morning sun also slants in
     // under the crowns, so the floor isn't uniformly dark)
