@@ -1,6 +1,7 @@
 import * as THREE from 'three';
-import { enuToWorld, curvatureDrop } from './location.js';
-import { atmosphereGLSL, atmosphereUniforms } from './atmosphere.js';
+import { enuToWorld, curvatureDrop, VIEW_BEARING } from './location.js';
+import { atmosphereGLSL } from './atmosphere.js';
+import { layoutGLSL, layoutUniforms, TRAIL } from './forest/layout.js';
 
 /**
  * The real landscape around the viewpoint (built by `npm run build:terrain`),
@@ -8,10 +9,14 @@ import { atmosphereGLSL, atmosphereUniforms } from './atmosphere.js';
  * the middle, so detail is spent where the eye can see it.
  *
  * Lighting, haze and valley fog are done in its own shader so the distant
- * land behaves like real air and light at that scale (and isn't affected by
- * the lights fitted to the face).
+ * land behaves like real air and light at that scale.
+ *
+ * The returned mesh carries helpers in `userData`:
+ *   heightAt(x, z)  ground height (world y) at a world position
+ *   fieldAt(x, z)   0..1 likelihood of open field there
+ *   trailDir        unit world vector along the trail (follows the contour)
  */
-export async function loadTerrain(sunDir) {
+export async function loadTerrain(atm) {
   const [meta, buffer] = await Promise.all([
     fetch('/terrain/terrain.json').then((r) => r.json()),
     fetch('/terrain/terrain.bin').then((r) => r.arrayBuffer()),
@@ -22,10 +27,38 @@ export async function loadTerrain(sunDir) {
   const field = new Uint8Array(buffer, count * 4, count);
   const sun = new Uint8Array(buffer, count * 5, count);
   const sky = new Uint8Array(buffer, count * 6, count);
+  const logRatio = Math.log(rMax / rMin);
+  const ringRadius = (j) => rMin * Math.exp((logRatio * j) / (rings - 1));
 
-  const positions = new Float32Array(count * 3);
+  // ---- lookups (world x/z → polar grid, bilinear)
+  const rad = (VIEW_BEARING * Math.PI) / 180;
+  const sB = Math.sin(rad), cB = Math.cos(rad);
+  function sample(arr, x, z, scale, centerValue) {
+    const fwd = z, right = -x;
+    const e = fwd * sB + right * cB;
+    const n = fwd * cB - right * sB;
+    const r = Math.hypot(e, n);
+    let k = ((Math.atan2(e, n) / (2 * Math.PI)) * rays + rays) % rays;
+    const k0 = Math.floor(k), k1 = (k0 + 1) % rays, fk = k - k0;
+    const ring = (j) => (arr[j * rays + k0] * (1 - fk) + arr[j * rays + k1] * fk) * scale;
+    if (r <= rMin) return centerValue + (ring(0) - centerValue) * (r / rMin);
+    const j = Math.min(rings - 1.001, (Math.log(r / rMin) / logRatio) * (rings - 1));
+    const j0 = Math.floor(j), fj = j - j0;
+    return ring(j0) * (1 - fj) + ring(j0 + 1) * fj;
+  }
+  const heightAt = (x, z) => sample(heights, x, z, 1, 0) - curvatureDrop(Math.hypot(x, z));
+  const fieldAt = (x, z) => sample(field, x, z, 1 / 255, 0);
+
+  // Trail follows the contour of the slope at the viewpoint.
+  const gx = heightAt(6, 0) - heightAt(-6, 0);
+  const gz = heightAt(0, 6) - heightAt(0, -6);
+  const trailDir = new THREE.Vector3(-gz, 0, gx).normalize();
+
+  // ---- geometry: rings + a center vertex where the person stands
+  const total = count + 1;
+  const positions = new Float32Array(total * 3);
   for (let j = 0; j < rings; j++) {
-    const r = rMin * (rMax / rMin) ** (j / (rings - 1));
+    const r = ringRadius(j);
     const drop = curvatureDrop(r);
     for (let k = 0; k < rays; k++) {
       const b = (k / rays) * 2 * Math.PI;
@@ -36,30 +69,39 @@ export async function loadTerrain(sunDir) {
       positions[i * 3 + 2] = z;
     }
   }
+  const center = count; // at the origin, ground height 0
+  const withCenter = (arr, v) => {
+    const out = new Uint8Array(total);
+    out.set(arr);
+    out[center] = v;
+    return out;
+  };
 
-  const indices = new Uint32Array((rings - 1) * rays * 6);
+  const indices = new Uint32Array((rings - 1) * rays * 6 + rays * 3);
   let p = 0;
   for (let j = 0; j < rings - 1; j++) {
     for (let k = 0; k < rays; k++) {
       const a = j * rays + k;
       const b = j * rays + ((k + 1) % rays);
-      const c = a + rays;
-      const d = b + rays;
-      indices.set([a, c, b, b, c, d], p);
+      indices.set([a, a + rays, b, b, a + rays, b + rays], p);
       p += 6;
     }
+  }
+  for (let k = 0; k < rays; k++) {
+    indices.set([center, k, (k + 1) % rays], p); // same winding as the rings
+    p += 3;
   }
 
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geometry.setAttribute('aField', new THREE.BufferAttribute(field, 1, true));
-  geometry.setAttribute('aSun', new THREE.BufferAttribute(sun, 1, true));
-  geometry.setAttribute('aSky', new THREE.BufferAttribute(sky, 1, true));
+  geometry.setAttribute('aField', new THREE.BufferAttribute(withCenter(field, 0), 1, true));
+  geometry.setAttribute('aSun', new THREE.BufferAttribute(withCenter(sun, 255), 1, true));
+  geometry.setAttribute('aSky', new THREE.BufferAttribute(withCenter(sky, 255), 1, true));
   geometry.setIndex(new THREE.BufferAttribute(indices, 1));
   geometry.computeVertexNormals();
-  // The ray order (compass bearings) mirrors into world space, which can flip
-  // the triangle winding. If faces point down, reverse every triangle so
-  // they face the sky (and aren't culled as back faces).
+  // The compass ray order mirrors into world space, which can flip the
+  // triangle winding. If faces point down, reverse every triangle so they
+  // face the sky (and aren't culled as back faces).
   const nrm = geometry.attributes.normal;
   let up = 0;
   for (let i = 0; i < nrm.count; i += 97) up += nrm.getY(i);
@@ -75,14 +117,14 @@ export async function loadTerrain(sunDir) {
   geometry.computeBoundingSphere();
 
   const material = new THREE.ShaderMaterial({
-    uniforms: atmosphereUniforms(sunDir),
+    uniforms: { ...atm, ...layoutUniforms(trailDir), uTrailHalfWidth: { value: TRAIL.halfWidth } },
     vertexShader,
     fragmentShader,
   });
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = 'terrain';
   mesh.frustumCulled = false;
-  mesh.userData.attribution = meta.attribution;
+  Object.assign(mesh.userData, { heightAt, fieldAt, trailDir, attribution: meta.attribution });
   return mesh;
 }
 
@@ -108,83 +150,77 @@ const vertexShader = /* glsl */ `
 
 const fragmentShader = /* glsl */ `
   ${atmosphereGLSL}
+  ${layoutGLSL}
+  uniform float uTrailHalfWidth;
   varying vec3 vWorld;
   varying vec3 vNormal;
   varying float vField;
   varying float vSun;
   varying float vSky;
 
-  float tHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-  float tNoise(vec2 p) {
-    vec2 i = floor(p), f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    return mix(mix(tHash(i), tHash(i + vec2(1, 0)), f.x),
-               mix(tHash(i + vec2(0, 1)), tHash(i + vec2(1, 1)), f.x), f.y);
-  }
-  float tFbm(vec2 p) {
-    float s = 0.0, a = 0.5;
-    for (int i = 0; i < 4; i++) { s += a * tNoise(p); p *= 2.07; a *= 0.5; }
-    return s;
-  }
-
-  // Optical depth of the valley fog along a ray (exponential height fog,
-  // integrated analytically). Heights are relative to the fog top.
-  float fogDepth(vec3 ro, vec3 rd, float dist, float top) {
-    float b = 1.0 / uFogFalloff;
-    float a = uFogDensity;
-    float y0 = ro.y - top;
-    float dy = rd.y;
-    float start = a * exp(-b * y0);
-    if (abs(dy) < 1e-4) return start * dist;
-    return start * (1.0 - exp(-b * dy * dist)) / (b * dy);
-  }
+  float tNoise(vec2 p) { return atmNoise(p); }
+  float tFbm(vec2 p) { return atmFbm(p); }
 
   void main() {
     vec3 n = normalize(vNormal);
-    vec3 toCam = cameraPosition - vWorld;
-    float dist = length(toCam);
-    vec3 rd = -toCam / dist; // camera → point
+    vec2 p = vWorld.xz;
 
-    // ---- surface
+    // ---- distant landscape: canopy seen from above
     // Late-summer forest: deep greens with patchy variation between stands,
-    // a hint of early yellowing. Fields: lighter, drier green.
-    float stand = tFbm(vWorld.xz / 180.0);
+    // a hint of early yellowing. Fields: mostly green crops and hay, the odd
+    // mown golden one.
+    float stand = tFbm(p / 180.0);
     vec3 forest = mix(vec3(0.020, 0.038, 0.014), vec3(0.040, 0.055, 0.018), stand);
-    forest = mix(forest, vec3(0.055, 0.055, 0.020), smoothstep(0.62, 0.8, tFbm(vWorld.xz / 400.0 + 7.0)) * 0.5);
-    // Fields: mostly green crops and hay, the odd mown golden one.
-    float fieldKind = tNoise(vWorld.xz / 140.0);
-    vec3 meadow = mix(vec3(0.045, 0.075, 0.022), vec3(0.065, 0.09, 0.03), tFbm(vWorld.xz / 40.0));
+    forest = mix(forest, vec3(0.055, 0.055, 0.020), smoothstep(0.62, 0.8, tFbm(p / 400.0 + 7.0)) * 0.5);
+    float fieldKind = tNoise(p / 140.0);
+    vec3 meadow = mix(vec3(0.045, 0.075, 0.022), vec3(0.065, 0.09, 0.03), tFbm(p / 40.0));
     meadow = mix(meadow, vec3(0.11, 0.095, 0.04), smoothstep(0.68, 0.75, fieldKind));
-    float fieldMask = smoothstep(0.35, 0.75, vField + (tNoise(vWorld.xz / 90.0) - 0.5) * 0.3);
+    float fieldMask = smoothstep(0.35, 0.75, vField + (tNoise(p / 90.0) - 0.5) * 0.3);
     vec3 albedo = mix(forest, meadow, fieldMask);
 
     // Tree crowns: bumpy canopy texture, faded out with distance before it
     // would shimmer.
     float crownScale = 7.0;
-    float crowns = tFbm(vWorld.xz / crownScale);
-    float crownFade = 1.0 - smoothstep(0.5, 1.5, fwidth(vWorld.x) / crownScale + fwidth(vWorld.z) / crownScale);
+    float crowns = tFbm(p / crownScale);
+    float crownFade = 1.0 - smoothstep(0.5, 1.5, (fwidth(p.x) + fwidth(p.y)) / crownScale);
     albedo *= mix(1.0, 0.55 + 0.9 * crowns, crownFade * (1.0 - fieldMask));
+    float canopyShade = 1.0; // how much direct sun reaches this ground
+
+    // ---- near the person: real trees stand here, so this is the ground
+    // beneath them — leaf litter in deep shade — plus the trail and the gap.
+    float trees = treeRegion(p) * (1.0 - fieldMask);
+    vec3 litter = mix(vec3(0.045, 0.032, 0.018), vec3(0.03, 0.04, 0.018), tFbm(p / 3.0));
+    litter *= 0.75 + 0.5 * tNoise(p * 2.5);
+    albedo = mix(albedo, litter, trees);
+    // dappled light through the canopy
+    float flecks = smoothstep(0.62, 0.72, tFbm(p / 1.6 + 3.0));
+    canopyShade = mix(canopyShade, 0.06 + 0.5 * flecks, trees);
+
+    // The gap: open to the sky, rough late-summer growth — weeds, grass gone
+    // to seed, bare patches, shadows of the scrub.
+    float gap = gapMask(p, 0.08);
+    vec3 growth = mix(vec3(0.03, 0.045, 0.014), vec3(0.07, 0.07, 0.03), tFbm(p / 0.9));
+    growth = mix(growth, vec3(0.05, 0.038, 0.022), smoothstep(0.55, 0.7, tFbm(p / 2.5 + 11.0)));
+    growth *= 0.6 + 0.6 * tNoise(p * 3.0);
+    albedo = mix(albedo, growth, gap);
+    canopyShade = mix(canopyShade, 1.0, gap);
+
+    // The trail: worn dirt along the contour.
+    float along = abs(dot(p, uTrailDir));
+    float tread = (1.0 - smoothstep(uTrailHalfWidth - 0.15, uTrailHalfWidth + 0.25,
+                    trailDist(p) + (tNoise(p * 1.7) - 0.5) * 0.35))
+                * (1.0 - smoothstep(150.0, 200.0, along));
+    vec3 dirt = mix(vec3(0.075, 0.055, 0.035), vec3(0.06, 0.045, 0.03), tNoise(p * 6.0));
+    albedo = mix(albedo, dirt, tread);
 
     // ---- light
     float ndl = max(dot(n, uSunDir), 0.0);
-    // Forest canopy scatters light even on slopes facing away a little.
-    float wrap = max((dot(n, uSunDir) + 0.25) / 1.25, 0.0);
-    float direct = mix(wrap, ndl, fieldMask) * vSun;
-    vec3 col = albedo * (uSunColor * direct + uSkyLight * (0.25 + 0.75 * vSky) * (0.6 + 0.4 * n.y));
+    float wrap = max((dot(n, uSunDir) + 0.25) / 1.25, 0.0); // canopy scatters light
+    float openGround = max(fieldMask, max(trees, gap));
+    float direct = mix(wrap, ndl, openGround) * vSun * canopyShade;
+    float ambient = (0.25 + 0.75 * vSky) * mix(1.0, 0.45, trees * (1.0 - gap));
+    vec3 col = albedo * (uSunColor * direct + uSkyLight * ambient * (0.6 + 0.4 * n.y));
 
-    // ---- air
-    float haze = 1.0 - exp(-dist / uHazeDistance);
-    // The fog top rises and dips across the landscape so it reads as a
-    // living layer rather than a flat line.
-    float top = uFogTop + (tFbm(vWorld.xz / 700.0) - 0.5) * 2.0 * uFogTopVariation;
-    float fog = 1.0 - exp(-fogDepth(cameraPosition, rd, dist, top));
-    vec3 hc = hazeColor(rd);
-    // Fog is lit by the low sun: brighter looking toward it.
-    float s = max(dot(rd, uSunDir), 0.0);
-    vec3 fc = uFogColor * (0.9 + 0.8 * pow(s, 4.0)) + uSunGlow * pow(s, 20.0) * 0.6;
-    col = mix(col, hc, haze);
-    col = mix(col, fc, fog);
-
-    gl_FragColor = vec4(col * uLevel, 1.0);
+    gl_FragColor = vec4(applyAtmosphere(col, vWorld), 1.0);
   }
 `;

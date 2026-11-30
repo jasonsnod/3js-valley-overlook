@@ -90,6 +90,10 @@ export class OpeningBeat {
     return 0;
   }
 
+  backdropLevel() {
+    return 0;
+  }
+
   update(t) {
     if (t < OPENING.end) this.catchlights.set(catchlightLevel(t), OPENING.glowSize);
   }

@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
 import { createRenderer } from './core/renderer.js';
-import { createCamera, setClipping } from './core/camera.js';
+import { createCamera } from './core/camera.js';
 import { createComposer } from './core/post.js';
 import { Loop } from './core/Loop.js';
 import { handleResize } from './core/resize.js';
@@ -10,25 +10,31 @@ import { handleResize } from './core/resize.js';
 import { Timeline } from './timeline/Timeline.js';
 import { OpeningBeat } from './beats/opening.js';
 import { PullOutBeat } from './beats/pullout.js';
+import { TurnBeat } from './beats/turn.js';
+import { OutlookBeat } from './beats/outlook.js';
 import { DebugPanel } from './debug/DebugPanel.js';
 
 import { createEnvironment } from './world/environment.js';
 import { createSkyEnvironment } from './world/skyEnvironment.js';
 import { createSky } from './world/sky.js';
 import { loadTerrain } from './world/terrain.js';
-import { loadHead, EYE_LEVEL } from './world/head.js';
+import { atmosphereUniforms } from './world/atmosphere.js';
+import { createForest } from './world/forest/forest.js';
+import { loadHead } from './world/head.js';
 import { Catchlights, sunDirection } from './world/catchlights.js';
 
-const DURATION = 180; // seconds — the whole piece
+export const DURATION = 180; // seconds — the whole piece; it cuts to black here
 
 /**
  * Owns the renderer/scene/camera, assembles the world, and runs the
  * timeline: each frame the beats pose the scene for `timeline.time`.
+ *
+ * Beats, in order: opening (light in darkness) → pull-out (eye to face) →
+ * turn (into the person's point of view) → outlook (the valley).
  */
 export class World {
-  constructor(canvas, { debug = false, startAt = 0, pov = false, clearAir = false } = {}) {
+  constructor(canvas, { debug = false, startAt = 0, clearAir = false } = {}) {
     this.debug = debug;
-    this.pov = pov;
     this.clearAir = clearAir;
     this.renderer = createRenderer(canvas);
     this.scene = new THREE.Scene();
@@ -60,6 +66,7 @@ export class World {
 
   async build() {
     const sunDir = sunDirection(); // the real sun at the real place and moment
+    this.sunDir = sunDir;
 
     this.env = createEnvironment(this.scene);
     this.env.setLevel(0); // the piece opens in total darkness
@@ -67,61 +74,60 @@ export class World {
     // Outdoor sky for skin and eyes to reflect.
     this.scene.environment = createSkyEnvironment(this.renderer);
 
-    const [head, terrain] = await Promise.all([loadHead(), loadTerrain(sunDir)]);
-
-    this.sky = createSky(sunDir);
-    this.terrain = terrain;
-    this.scene.add(this.sky, this.terrain);
-    this.env.backdropTargets.push(this.sky.material, this.terrain.material);
+    // One shared set of air/light values for sky, terrain and trees.
+    this.atm = atmosphereUniforms(sunDir);
+    this.env.backdropTargets.push(this.atm.uLevel);
     if (this.clearAir) {
       // Debug (?clearair): no haze or fog, to inspect the land itself.
-      const u = this.terrain.material.uniforms;
-      u.uFogDensity.value = 0;
-      u.uHazeDistance.value = 1e9;
+      this.atm.uFogDensity.value = 0;
+      this.atm.uHazeDistance.value = 1e9;
     }
+
+    const [head, terrain] = await Promise.all([loadHead(), loadTerrain(this.atm)]);
+
+    this.sky = createSky(this.atm);
+    this.terrain = terrain;
+    this.forest = createForest(terrain, this.atm);
+    this.scene.add(this.sky, this.terrain, this.forest);
+    if (this.debug) console.info('forest trees', JSON.stringify(this.forest.userData.counts));
 
     this.head = head;
     this.scene.add(this.head);
     this.head.updateMatrixWorld(true);
-    const headCenter = this.head.localToWorld(new THREE.Vector3(0, -0.03, -0.04));
-    this.env.aimSun(headCenter, sunDir, 0.3);
+    this.headShadowTarget = this.head.localToWorld(new THREE.Vector3(0, -0.03, -0.04));
 
     this.catchlights = new Catchlights(this.scene, this.head);
     const ctx = { scene: this.scene, head: this.head, catchlights: this.catchlights };
-    this.beats.push(new OpeningBeat(ctx), new PullOutBeat(ctx));
+    const pullout = new PullOutBeat(ctx);
+    this.beats.push(new OpeningBeat(ctx), pullout, new TurnBeat({ ...ctx, pullout }), new OutlookBeat());
   }
 
   update(delta) {
     this.timeline.update(delta);
     const t = this.timeline.time;
+    const ended = t >= DURATION; // hold on the valley, then straight to black
 
-    // Scene lighting comes from the beats (dark until the pull-out). The
-    // landscape stays hidden behind the face for now — it's revealed by the
-    // move into the person's point of view (not built yet).
-    const full = this.forceLights || this.pov;
-    const light = Math.max(0, ...this.beats.map((b) => b.lightLevel(t)));
-    this.env?.setLevel(full ? 1 : light, full ? 1 : 0);
+    // The beat that most recently started is in charge of the camera.
+    const active = this.beats.findLast((b) => b.ownsCamera(t));
 
-    if (this.pov && !this.freeCamera) {
-      this.posePointOfView();
-    } else if (!this.freeCamera) {
-      // The first beat that claims the camera at this moment poses it.
-      this.beats.find((b) => b.ownsCamera(t))?.poseCamera(this.camera, t);
+    // Light on the person and the landscape behind/around them.
+    const light = ended ? 0 : Math.max(0, ...this.beats.map((b) => b.lightLevel(t)));
+    const backdrop = ended ? 0 : Math.max(0, ...this.beats.map((b) => b.backdropLevel(t)));
+    this.env?.setLevel(this.forceLights ? 1 : light, this.forceLights ? 1 : backdrop);
+
+    // Shadows fitted to what's on screen: the face, or the forest.
+    if (this.headShadowTarget) {
+      const frame = active?.shadowFrame?.(t) ?? { target: this.headShadowTarget, extent: 0.3 };
+      this.env.aimSun(frame.target, this.sunDir, frame.extent);
     }
+
+    if (!this.freeCamera) active?.poseCamera(this.camera, t);
     for (const beat of this.beats) beat.update(t);
+    if (ended) this.catchlights?.set(0, 0.001);
     this.catchlights?.faceCamera(this.camera);
 
     if (this.controls?.enabled) this.controls.update();
     this.panel?.update();
-  }
-
-  /** Debug (?pov): look out through the person's eyes toward the valley. */
-  posePointOfView() {
-    this.camera.position.set(0, EYE_LEVEL, 0.12);
-    this.camera.rotation.set(THREE.MathUtils.degToRad(-3), Math.PI, 0); // face +Z, slightly down
-    this.camera.fov = 55;
-    setClipping(this.camera, 1000);
-    this.camera.updateProjectionMatrix();
   }
 
   setFreeCamera(on) {

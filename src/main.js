@@ -1,15 +1,16 @@
 import { World } from './World.js';
+import { OUTLOOK } from './beats/outlook.js';
 
 const canvas = document.querySelector('#scene');
 const params = new URLSearchParams(window.location.search);
 const debug = params.has('debug');
-const startAt = parseFloat(params.get('t')) || 0; // e.g. ?debug&t=30
-const pov = params.has('pov'); // debug: view the landscape from the person's eyes
-
+// Start time: ?t=30, or ?pov to jump straight to the view over the valley.
+const startAt = params.has('pov') ? OUTLOOK.start + 4 : parseFloat(params.get('t')) || 0;
 const clearAir = params.has('clearair'); // debug: no haze/fog
 
-const world = new World(canvas, { debug, startAt, pov, clearAir });
-world.start(); // renders (black) while the model loads
+const world = new World(canvas, { debug, startAt, clearAir });
+if (debug) window.world = world; // for inspecting/scripting from the browser console
+world.start(); // renders (black) while everything loads
 
 world
   .build()

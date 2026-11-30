@@ -10,7 +10,13 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
  */
 export function createComposer(renderer, scene, camera) {
   const size = renderer.getSize(new THREE.Vector2());
-  const composer = new EffectComposer(renderer);
+  // Multisampled HDR target: rendering through post-processing otherwise
+  // loses antialiasing, which shows badly on foliage and hair.
+  const target = new THREE.WebGLRenderTarget(size.x * renderer.getPixelRatio(), size.y * renderer.getPixelRatio(), {
+    type: THREE.HalfFloatType,
+    samples: 4,
+  });
+  const composer = new EffectComposer(renderer, target);
   composer.addPass(new RenderPass(scene, camera));
 
   // strength, radius, threshold — gentle: a soft lens glow, not a fog.

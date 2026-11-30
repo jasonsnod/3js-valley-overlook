@@ -52,8 +52,19 @@ export class PullOutBeat {
     return u * u * u * (u * (u * 6 - 15) + 10); // smootherstep
   }
 
+  /** Holds the final framing after the move until the turn begins. */
   ownsCamera(t) {
-    return t >= PULLOUT.start; // holds the final framing until the next beat exists
+    return t >= PULLOUT.start;
+  }
+
+  /** Where the camera ends up: the turn starts from exactly here. */
+  endPose() {
+    const dist = frameToDist(PULLOUT.endFrameHeight, PULLOUT.endFov);
+    return {
+      position: this.faceCenter.clone().add(new THREE.Vector3(0, 0, dist)),
+      target: this.faceCenter.clone(),
+      fov: PULLOUT.endFov,
+    };
   }
 
   poseCamera(camera, t) {
@@ -79,6 +90,11 @@ export class PullOutBeat {
   lightLevel(t) {
     const { start, end, curve } = PULLOUT.light;
     return Math.pow(smoothstep(start, end, t), curve);
+  }
+
+  /** The forest behind the person rises out of the dark with the light. */
+  backdropLevel(t) {
+    return this.lightLevel(t);
   }
 
   update(t) {

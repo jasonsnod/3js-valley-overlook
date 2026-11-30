@@ -14,7 +14,7 @@ import * as THREE from 'three';
  */
 export function createEnvironment(scene) {
   scene.background = new THREE.Color(0, 0, 0);
-  const backdropTargets = []; // ShaderMaterials with a uLevel uniform
+  const backdropTargets = []; // { value } uniforms controlling sky/landscape brightness
 
   // Soft fill: sky color from above, earthy bounce from below.
   const hemi = new THREE.HemisphereLight('#cfe3ff', '#4a4632', 0.6);
@@ -34,7 +34,7 @@ export function createEnvironment(scene) {
     sun.intensity = base.sun * light;
     hemi.visible = sun.visible = light > 0;
     scene.environmentIntensity = base.env * light;
-    for (const m of backdropTargets) m.uniforms.uLevel.value = backdrop;
+    for (const u of backdropTargets) u.value = backdrop;
   }
 
   function aimSun(target, direction, extent) {

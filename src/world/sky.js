@@ -1,15 +1,16 @@
 import * as THREE from 'three';
-import { atmosphereGLSL, atmosphereUniforms } from './atmosphere.js';
+import { atmosphereGLSL } from './atmosphere.js';
 
 /**
  * Morning sky dome: deep blue overhead, pale hazy horizon, a warm glow
  * around the low sun, and the sun disk itself (bright enough to bloom).
+ * `atm` is the shared atmosphere uniforms object.
  */
-export function createSky(sunDir) {
+export function createSky(atm) {
   const material = new THREE.ShaderMaterial({
     side: THREE.BackSide,
     depthWrite: false,
-    uniforms: atmosphereUniforms(sunDir),
+    uniforms: atm,
     vertexShader: /* glsl */ `
       varying vec3 vDir;
       void main() {
