@@ -21,7 +21,9 @@ export function createForest(terrain, atm) {
     map: createLeafTexture(),
     alphaTest: 0.45,
     side: THREE.DoubleSide,
-    roughness: 0.75,
+    // Fully matte: a glossy sheen on backlit cards read as white blossoms.
+    roughness: 1,
+    envMapIntensity: 0.6,
   });
   addAtmosphere(leafMaterial, atm, (shader) => {
     // Keep the crown-shaped normals on both faces of each card (by default
@@ -35,11 +37,12 @@ export function createForest(terrain, atm) {
       '#include <opaque_fragment>',
       `vec3 viewToFrag = normalize(vAtmWorld - cameraPosition);
        float through = pow(max(dot(viewToFrag, uSunDir), 0.0), 6.0);
-       outgoingLight += diffuseColor.rgb * vec3(0.9, 1.0, 0.55) * uSunColor * through * 0.1;
+       // backlit leaves glow a saturated yellow-green, not white
+       outgoingLight += diffuseColor.rgb * vec3(0.55, 1.0, 0.2) * uSunColor * through * 0.12;
        #include <opaque_fragment>`,
     );
   });
-  leafMaterial.customProgramCacheKey = () => 'forest-leaves-v1';
+  leafMaterial.customProgramCacheKey = () => 'forest-leaves-v2';
 
   // Bark in a forest reads dark: shaded, damp, often mossy.
   const barkMaterial = new THREE.MeshStandardMaterial({
@@ -127,7 +130,7 @@ export function createForest(terrain, atm) {
       const d = Math.hypot(x, z);
       if (d < 1.5 || !hasTrees(x, z)) continue;
       const lod = d < FOREST.understoryRadius ? 0 : 1;
-      if (lod && rnd() < 0.45) continue; // sparser where it's far away
+      if (lod && rnd() < 0.15) continue; // slightly sparser where it's far away
       const along = Math.abs(x * trailDir.x + z * trailDir.z);
       if (along < TRAIL.length && trailDistance(x, z, trailDir) < TRAIL.halfWidth + 0.5 + rnd() * 0.6) continue;
       if (fieldAt(x, z) > 0.45) continue;

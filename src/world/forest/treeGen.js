@@ -18,7 +18,9 @@ export function makeTree(seed, lod) {
 
   const height = between(19, 27);
   const baseRadius = between(0.2, 0.34);
-  const crownBase = height * between(0.42, 0.54);
+  // Distant trees carry foliage lower: seen from above and far off, bare
+  // lower trunks would otherwise line up like a fence.
+  const crownBase = height * between(0.42, 0.54) * (lod ? 0.6 : 1);
   const crownRadius = between(3.6, 5.6);
   const crownCenter = new THREE.Vector3(0, (crownBase + height) / 2, 0);
 

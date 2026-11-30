@@ -189,12 +189,13 @@ const fragmentShader = /* glsl */ `
     // ---- near the person: real trees stand here, so this is the ground
     // beneath them — leaf litter in deep shade — plus the trail and the gap.
     float trees = treeRegion(p) * (1.0 - fieldMask);
-    vec3 litter = mix(vec3(0.045, 0.032, 0.018), vec3(0.03, 0.04, 0.018), tFbm(p / 3.0));
+    vec3 litter = mix(vec3(0.075, 0.055, 0.032), vec3(0.05, 0.06, 0.028), tFbm(p / 3.0));
     litter *= 0.75 + 0.5 * tNoise(p * 2.5);
     albedo = mix(albedo, litter, trees);
-    // dappled light through the canopy
-    float flecks = smoothstep(0.62, 0.72, tFbm(p / 1.6 + 3.0));
-    canopyShade = mix(canopyShade, 0.06 + 0.5 * flecks, trees);
+    // dappled light through the canopy (the low morning sun also slants in
+    // under the crowns, so the floor isn't uniformly dark)
+    float flecks = smoothstep(0.6, 0.72, tFbm(p / 1.6 + 3.0));
+    canopyShade = mix(canopyShade, 0.18 + 0.6 * flecks, trees);
 
     // The gap: open to the sky, rough late-summer growth — weeds, grass gone
     // to seed, bare patches, shadows of the scrub.
@@ -218,7 +219,7 @@ const fragmentShader = /* glsl */ `
     float wrap = max((dot(n, uSunDir) + 0.25) / 1.25, 0.0); // canopy scatters light
     float openGround = max(fieldMask, max(trees, gap));
     float direct = mix(wrap, ndl, openGround) * vSun * canopyShade;
-    float ambient = (0.25 + 0.75 * vSky) * mix(1.0, 0.45, trees * (1.0 - gap));
+    float ambient = (0.25 + 0.75 * vSky) * mix(1.0, 0.65, trees * (1.0 - gap));
     vec3 col = albedo * (uSunColor * direct + uSkyLight * ambient * (0.6 + 0.4 * n.y));
 
     gl_FragColor = vec4(applyAtmosphere(col, vWorld), 1.0);
