@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Valley Overlook — offline render</title>
+    <style>
+      html, body { margin: 0; background: #111; color: #ddd; font: 14px/1.5 system-ui, sans-serif; }
+      #scene { display: block; width: min(100vw, 1280px); aspect-ratio: 16 / 9; height: auto; margin: 0 auto; background: #000; }
+      #ui { max-width: 1280px; margin: 12px auto; padding: 0 12px; }
+      button { font: inherit; padding: 6px 14px; margin-right: 8px; }
+      label { margin-right: 14px; }
+      input[type='number'] { width: 5em; }
+      #status { white-space: pre-wrap; font-family: ui-monospace, monospace; margin-top: 10px; }
+    </style>
+  </head>
+  <body>
+    <canvas id="scene"></canvas>
+    <div id="ui">
+      <label>Start at part <input id="fromPart" type="number" min="1" value="1" /></label>
+      <label>Stop after part <input id="toPart" type="number" min="1" /></label>
+      <button id="start" disabled>Loading scene…</button>
+      <button id="stop" disabled>Stop after this part</button>
+      <div id="status"></div>
+    </div>
+    <script type="module" src="/src/render.js"></script>
+  </body>
+</html>
