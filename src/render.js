@@ -1,15 +1,15 @@
-import { Muxer, ArrayBufferTarget } from 'mp4-muxer';
+import { Muxer, ArrayBufferTarget, FileSystemWritableFileStreamTarget } from 'mp4-muxer';
 import { World, DURATION } from './World.js';
 
 /**
  * Offline renderer: steps the timeline at an exact frame rate (never real
  * time), so the video is perfectly smooth however slow each frame is to draw.
- * Frames are encoded in the browser (WebCodecs H.264) and saved as numbered
- * MP4 parts, so a render can stop at any part boundary and resume later.
+ * Frames are encoded in the browser (WebCodecs H.264) and streamed straight
+ * into one MP4 file on disk, so even a long, high-bitrate video never has to
+ * fit in memory.
  *
  * Open /render.html (dev server). URL options:
  *   ?width=1920&height=1080&fps=60   output format
- *   ?part=20                         seconds of video per part
  *   ?msaa=8&shadow=4096              quality extras (offline only)
  *   ?bitrate=24                      Mbit/s
  */
@@ -19,21 +19,18 @@ const CFG = {
   width: num('width', 1920),
   height: num('height', 1080),
   fps: num('fps', 60),
-  partSeconds: num('part', 20),
   msaa: num('msaa', 8),
   shadow: num('shadow', 4096),
   bitrate: num('bitrate', 24) * 1e6,
 };
 const totalFrames = Math.round(DURATION * CFG.fps);
-const framesPerPart = Math.round(CFG.partSeconds * CFG.fps);
-const partCount = Math.ceil(totalFrames / framesPerPart);
+const fileName = `valley-overlook_${CFG.height}p${CFG.fps}.mp4`;
+const estimatedMB = Math.round((CFG.bitrate * DURATION) / 8 / 1e6);
 
 const $ = (id) => document.getElementById(id);
 const startBtn = $('start');
 const stopBtn = $('stop');
 const statusEl = $('status');
-$('toPart').value = partCount;
-$('fromPart').max = $('toPart').max = partCount;
 const log = (msg) => (statusEl.textContent = msg);
 
 // ---- scene, at a fixed output size -------------------------------------------
@@ -86,21 +83,24 @@ if (!support.supported) {
   throw new Error('VideoEncoder config unsupported');
 }
 
-const fileName = (p) => {
-  const a = (p * framesPerPart) / CFG.fps;
-  const b = Math.min(totalFrames, (p + 1) * framesPerPart) / CFG.fps;
-  const pad = (s) => String(Math.round(s)).padStart(3, '0');
-  return `valley-overlook_${CFG.height}p${CFG.fps}_part${String(p + 1).padStart(2, '0')}_${pad(a)}-${pad(b)}s.mp4`;
-};
+// MessageChannel yields without the 4 ms setTimeout clamp.
+const channel = new MessageChannel();
+const yieldToBrowser = () =>
+  new Promise((r) => {
+    channel.port1.onmessage = () => r();
+    channel.port2.postMessage(0);
+  });
 
-async function encodePart(p, onProgress) {
-  const first = p * framesPerPart;
-  const last = Math.min(totalFrames, first + framesPerPart); // exclusive
-  const target = new ArrayBufferTarget();
+/**
+ * Renders and encodes every frame into `target`. Returns false if cancelled.
+ * `fastStart: false` lets the muxer write as it goes (the index goes at the
+ * end of the file, which every normal player handles).
+ */
+async function encodeAll(target, onProgress, cancelled) {
   const muxer = new Muxer({
     target,
     video: { codec: 'avc', width: CFG.width, height: CFG.height, frameRate: CFG.fps },
-    fastStart: 'in-memory',
+    fastStart: false,
   });
   let error = null;
   const encoder = new VideoEncoder({
@@ -110,115 +110,108 @@ async function encodePart(p, onProgress) {
   encoder.configure(codecConfig);
 
   const usPerFrame = 1e6 / CFG.fps;
-  for (let f = first; f < last; f++) {
+  for (let f = 0; f < totalFrames; f++) {
     if (error) throw error;
+    if (cancelled()) {
+      encoder.close();
+      return false;
+    }
     renderAt(f / CFG.fps);
-    // Timestamps restart at 0 in each part, so parts join cleanly.
-    const frame = new VideoFrame(canvas, { timestamp: Math.round((f - first) * usPerFrame), duration: Math.round(usPerFrame) });
-    encoder.encode(frame, { keyFrame: (f - first) % (CFG.fps * 2) === 0 });
+    const frame = new VideoFrame(canvas, { timestamp: Math.round(f * usPerFrame), duration: Math.round(usPerFrame) });
+    encoder.encode(frame, { keyFrame: f % (CFG.fps * 2) === 0 });
     frame.close();
     while (encoder.encodeQueueSize > 6) await new Promise((r) => setTimeout(r, 1));
-    onProgress(f - first + 1, last - first);
+    onProgress(f + 1);
     await yieldToBrowser();
   }
   await encoder.flush();
   encoder.close();
   if (error) throw error;
   muxer.finalize();
-  return new Blob([target.buffer], { type: 'video/mp4' });
-}
-
-// MessageChannel yields without the 4 ms setTimeout clamp.
-const channel = new MessageChannel();
-const yieldToBrowser = () =>
-  new Promise((r) => {
-    channel.port1.onmessage = () => r();
-    channel.port2.postMessage(0);
-  });
-
-// ---- saving: straight into a chosen folder (Chrome/Edge), else downloads -----
-let dir = null;
-async function save(blob, name) {
-  if (dir) {
-    const fh = await dir.getFileHandle(name, { create: true });
-    const w = await fh.createWritable();
-    await w.write(blob);
-    await w.close();
-    return;
-  }
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+  return true;
 }
 
 // ---- UI ---------------------------------------------------------------------
-let stopRequested = false;
+let cancelRequested = false;
 startBtn.disabled = false;
-startBtn.textContent = 'Choose folder & start';
+startBtn.textContent = 'Choose file & start';
 log(
-  `Ready: ${CFG.width}×${CFG.height} @ ${CFG.fps} fps, ${totalFrames} frames in ${partCount} parts of ${CFG.partSeconds}s.\n` +
+  `Ready: ${CFG.width}×${CFG.height} @ ${CFG.fps} fps, ${totalFrames} frames (${DURATION}s) into one file, ~${estimatedMB} MB.\n` +
     `MSAA ${CFG.msaa}×, shadow map ${CFG.shadow}px, ${CFG.bitrate / 1e6} Mbit/s.\n` +
     `Keep this tab visible while rendering (hidden tabs are throttled).`,
 );
 
 stopBtn.onclick = () => {
-  stopRequested = true;
+  cancelRequested = true;
   stopBtn.disabled = true;
-  stopBtn.textContent = 'Stopping after this part…';
+  stopBtn.textContent = 'Cancelling…';
 };
 
 startBtn.onclick = async () => {
-  const from = Math.max(1, Math.min(partCount, parseInt($('fromPart').value) || 1)) - 1;
-  const to = Math.max(from + 1, Math.min(partCount, parseInt($('toPart').value) || partCount)) - 1;
-  if (window.showDirectoryPicker) {
+  // Stream to a file on disk (Chrome/Edge); otherwise build in memory and download.
+  let fileStream = null;
+  if (window.showSaveFilePicker) {
     try {
-      dir = await window.showDirectoryPicker({ id: 'valley-render', mode: 'readwrite' });
+      const handle = await window.showSaveFilePicker({
+        id: 'valley-render',
+        suggestedName: fileName,
+        types: [{ description: 'MP4 video', accept: { 'video/mp4': ['.mp4'] } }],
+      });
+      fileStream = await handle.createWritable();
     } catch {
       return; // picker cancelled
     }
   }
+  const target = fileStream ? new FileSystemWritableFileStreamTarget(fileStream) : new ArrayBufferTarget();
+
   startBtn.disabled = true;
   stopBtn.disabled = false;
+  cancelRequested = false;
   const t0 = performance.now();
-  let framesDone = 0;
-  const framesToDo = Math.min(totalFrames, (to + 1) * framesPerPart) - from * framesPerPart;
-  const done = [];
 
-  for (let p = from; p <= to; p++) {
-    const name = fileName(p);
-    const blob = await encodePart(p, (i, n) => {
-      if (i % 10 && i !== n) return;
-      const elapsed = (performance.now() - t0) / 1000;
-      const rate = (framesDone + i) / elapsed;
-      const eta = (framesToDo - framesDone - i) / rate;
-      log(
-        `Part ${p + 1}/${partCount}  frame ${i}/${n}   (${rate.toFixed(1)} frames/s)\n` +
-          `Overall ${framesDone + i}/${framesToDo} frames · elapsed ${fmt(elapsed)} · remaining ~${fmt(eta)}\n` +
-          (done.length ? `Saved: ${done.join(', ')}` : ''),
-      );
-    });
-    framesDone += Math.min(totalFrames, (p + 1) * framesPerPart) - p * framesPerPart;
-    await save(blob, name);
-    done.push(name);
-    console.info('saved', name, (blob.size / 1e6).toFixed(1) + ' MB');
-    if (stopRequested) break;
+  let finished = false;
+  try {
+    finished = await encodeAll(
+      target,
+      (i) => {
+        if (i % 10 && i !== totalFrames) return;
+        const elapsed = (performance.now() - t0) / 1000;
+        const rate = i / elapsed;
+        log(
+          `Frame ${i}/${totalFrames}  (${((100 * i) / totalFrames).toFixed(1)}%, video time ${(i / CFG.fps).toFixed(1)}s)\n` +
+            `${rate.toFixed(1)} frames/s · elapsed ${fmt(elapsed)} · remaining ~${fmt((totalFrames - i) / rate)}`,
+        );
+      },
+      () => cancelRequested,
+    );
+  } catch (err) {
+    console.error(err);
+    log(`Render failed: ${err?.message ?? err}`);
   }
 
-  const next = from + done.length + 1;
-  log(
-    `Finished ${done.length} part(s) in ${fmt((performance.now() - t0) / 1000)}.\nSaved: ${done.join(', ')}\n` +
-      (next <= partCount ? `To resume later: start at part ${next}.` : 'All parts rendered.'),
-  );
+  const took = fmt((performance.now() - t0) / 1000);
+  if (fileStream) {
+    if (finished) await fileStream.close();
+    else await fileStream.abort().catch(() => {}); // discard the partial file
+  } else if (finished) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([target.buffer], { type: 'video/mp4' }));
+    a.download = fileName;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+  }
+  if (finished) log(`Done in ${took}: saved ${fileName} (${totalFrames} frames).`);
+  else if (cancelRequested) log(`Cancelled after ${took}. No file was kept.`);
+
   startBtn.disabled = false;
   stopBtn.disabled = true;
-  stopBtn.textContent = 'Stop after this part';
-  stopRequested = false;
+  stopBtn.textContent = 'Cancel';
 };
 
 function fmt(s) {
   if (!isFinite(s)) return '…';
-  const m = Math.floor(s / 60);
-  return `${m}m ${String(Math.round(s % 60)).padStart(2, '0')}s`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = String(Math.round(s % 60)).padStart(2, '0');
+  return h ? `${h}h ${String(m).padStart(2, '0')}m ${sec}s` : `${m}m ${sec}s`;
 }
